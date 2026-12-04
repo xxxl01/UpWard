@@ -63,49 +63,71 @@ class ProjectListViewModel(application: Application) : AndroidViewModel(applicat
 
     val projects: Flow<List<ProjectEntity>> = repository.observeProjects()
 
-    // 图片上传：uploading 为进行中，uploadResult 非空时页面弹窗展示各张结果后清空
-    private val _uploading = MutableStateFlow(false)
-    val uploading: StateFlow<Boolean> = _uploading.asStateFlow()
-    private val _uploadResult = MutableStateFlow("")
-    val uploadResult: StateFlow<String> = _uploadResult.asStateFlow()
+    // 图片上传状态：选图后立刻弹出进度对话框，逐张更新，传完变成结果汇总，用户点“知道了”后清空
+    data class UploadUiState(
+        val total: Int = 0,
+        val done: Int = 0,
+        val success: Int = 0,
+        val currentName: String = "",
+        val lines: List<String> = emptyList(),
+        val finished: Boolean = false,
+        val message: String = ""
+    )
 
-    fun clearUploadResult() {
-        _uploadResult.value = ""
+    private val _upload = MutableStateFlow<UploadUiState?>(null)
+    val upload: StateFlow<UploadUiState?> = _upload.asStateFlow()
+    private var uploadJob: kotlinx.coroutines.Job? = null
+
+    val uploading: Boolean get() = _upload.value?.finished == false
+
+    fun dismissUpload() {
+        // 上传中点关闭等于取消剩余图片；已传完的不受影响
+        uploadJob?.cancel()
+        _upload.value = null
     }
 
     // 批量上传：每张图一个 POST、原始字节直传，文件名 photo-<时间戳>-<序号>.<扩展名>，逐张记录结果。
     fun uploadImages(uris: List<Uri>) {
-        if (uris.isEmpty() || _uploading.value) return
-        viewModelScope.launch {
+        if (uris.isEmpty() || uploading) return
+        uploadJob = viewModelScope.launch {
             val config = ImageServerConfig.load(configRepository)
             if (!config.isConfigured) {
-                _uploadResult.value = "请先在 设置 → 图片服务器 里配置服务器地址、数据源和令牌。"
+                _upload.value = UploadUiState(finished = true, message = "请先在 设置 → 图片服务器 里配置服务器地址、数据源和令牌。")
                 return@launch
             }
-            _uploading.value = true
             val client = ImageServerClient(config)
             val context = getApplication<Application>()
-            val lines = mutableListOf<String>()
-            var success = 0
             val stamp = System.currentTimeMillis()
+            var state = UploadUiState(total = uris.size, currentName = "准备上传…")
+            _upload.value = state
             uris.forEachIndexed { index, uri ->
                 val ext = MimeTypeMap.getSingleton()
                     .getExtensionFromMimeType(context.contentResolver.getType(uri))
                     ?.takeIf { it.isNotBlank() } ?: "jpg"
                 val name = "photo-$stamp-${index + 1}.$ext"
-                try {
+                state = state.copy(currentName = name)
+                _upload.value = state
+                val line = try {
                     val bytes = withContext(Dispatchers.IO) {
                         context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
                     } ?: throw IllegalStateException("图片读取失败")
                     client.upload(name, bytes)
-                    success++
-                    lines.add("✓ $name")
+                    state = state.copy(success = state.success + 1)
+                    "✓ $name"
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
                 } catch (e: Exception) {
-                    lines.add("✗ $name：${e.message ?: "上传失败"}")
+                    "✗ $name：${e.message ?: "上传失败"}"
                 }
+                state = state.copy(done = state.done + 1, lines = state.lines + line)
+                _upload.value = state
             }
-            _uploading.value = false
-            _uploadResult.value = "上传完成：成功 $success / ${uris.size}\n" + lines.joinToString("\n")
+            val failed = state.total - state.success
+            _upload.value = state.copy(
+                finished = true,
+                currentName = "",
+                message = if (failed == 0) "全部上传成功（${state.success} 张）" else "成功 ${state.success} 张，失败 $failed 张"
+            )
         }
     }
 

@@ -27,6 +27,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -72,8 +73,8 @@ fun ProjectListScreen(
     val globalReminderStatuses by viewModel.globalReminderStatuses.collectAsStateWithLifecycle()
     val lifecycleOwner = LocalLifecycleOwner.current
     var showStatusDialog by remember { mutableStateOf(false) }
-    val uploading by viewModel.uploading.collectAsStateWithLifecycle()
-    val uploadResult by viewModel.uploadResult.collectAsStateWithLifecycle()
+    val upload by viewModel.upload.collectAsStateWithLifecycle()
+    val uploading = upload?.finished == false
     val imagePicker = rememberLauncherForActivityResult(ActivityResultContracts.PickMultipleVisualMedia()) { uris ->
         viewModel.uploadImages(uris)
     }
@@ -136,12 +137,46 @@ fun ProjectListScreen(
         )
     }
 
-    if (uploadResult.isNotEmpty()) {
+    upload?.let { state ->
         AlertDialog(
-            onDismissRequest = viewModel::clearUploadResult,
-            title = { Text("图片上传") },
-            text = { Text(uploadResult) },
-            confirmButton = { TextButton(onClick = viewModel::clearUploadResult) { Text("知道了") } }
+            // 上传中点空白处不关闭，避免误触取消；用按钮明确取消
+            onDismissRequest = { if (state.finished) viewModel.dismissUpload() },
+            title = { Text(if (state.finished) "上传完成" else "正在上传图片") },
+            text = {
+                Column {
+                    if (state.finished) {
+                        Text(state.message, fontWeight = FontWeight.SemiBold)
+                    } else {
+                        Text("第 ${minOf(state.done + 1, state.total)} / ${state.total} 张：${state.currentName}")
+                        Spacer(modifier = Modifier.height(10.dp))
+                        LinearProgressIndicator(
+                            progress = { if (state.total == 0) 0f else state.done.toFloat() / state.total },
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                    if (state.lines.isNotEmpty()) {
+                        Spacer(modifier = Modifier.height(10.dp))
+                        Column(
+                            modifier = Modifier
+                                .heightIn(max = 220.dp)
+                                .verticalScroll(rememberScrollState())
+                        ) {
+                            state.lines.forEach { line ->
+                                Text(
+                                    text = line,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = if (line.startsWith("✗")) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface
+                                )
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = viewModel::dismissUpload) {
+                    Text(if (state.finished) "知道了" else "取消剩余")
+                }
+            }
         )
     }
 
