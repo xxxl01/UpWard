@@ -23,6 +23,9 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -69,6 +72,11 @@ fun ProjectListScreen(
     val globalReminderStatuses by viewModel.globalReminderStatuses.collectAsStateWithLifecycle()
     val lifecycleOwner = LocalLifecycleOwner.current
     var showStatusDialog by remember { mutableStateOf(false) }
+    val uploading by viewModel.uploading.collectAsStateWithLifecycle()
+    val uploadResult by viewModel.uploadResult.collectAsStateWithLifecycle()
+    val imagePicker = rememberLauncherForActivityResult(ActivityResultContracts.PickMultipleVisualMedia()) { uris ->
+        viewModel.uploadImages(uris)
+    }
 
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
@@ -97,7 +105,11 @@ fun ProjectListScreen(
             },
             onOpenViolationChat = onOpenViolationChat,
             onOpenConfigSettings = onOpenConfigSettings,
-            onCreateProject = onCreateProject
+            onCreateProject = onCreateProject,
+            uploading = uploading,
+            onUploadImages = {
+                imagePicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+            }
         )
 
         if (projects.isEmpty()) {
@@ -124,6 +136,15 @@ fun ProjectListScreen(
         )
     }
 
+    if (uploadResult.isNotEmpty()) {
+        AlertDialog(
+            onDismissRequest = viewModel::clearUploadResult,
+            title = { Text("图片上传") },
+            text = { Text(uploadResult) },
+            confirmButton = { TextButton(onClick = viewModel::clearUploadResult) { Text("知道了") } }
+        )
+    }
+
     if (showStatusDialog) {
         val today = viewModel.todayCheckInDate()
         ProjectDayStatusDialog(
@@ -143,7 +164,9 @@ private fun ProjectListHeader(
     onShowStatus: () -> Unit,
     onOpenViolationChat: () -> Unit,
     onOpenConfigSettings: () -> Unit,
-    onCreateProject: () -> Unit
+    onCreateProject: () -> Unit,
+    uploading: Boolean,
+    onUploadImages: () -> Unit
 ) {
     Column(
         modifier = Modifier
@@ -178,6 +201,13 @@ private fun ProjectListHeader(
                 contentDescription = "每日完成情况",
                 onClick = onShowStatus,
                 iconTint = Color(0xFF2E7D32)
+            )
+            Spacer(modifier = Modifier.width(4.dp))
+            HeaderIconButton(
+                icon = LucideR.drawable.lucide_ic_upload,
+                contentDescription = if (uploading) "正在上传图片" else "上传图片",
+                onClick = { if (!uploading) onUploadImages() },
+                iconTint = if (uploading) MaterialTheme.colorScheme.outline else MaterialTheme.colorScheme.onSurfaceVariant
             )
             Spacer(modifier = Modifier.width(4.dp))
             HeaderIconButton(

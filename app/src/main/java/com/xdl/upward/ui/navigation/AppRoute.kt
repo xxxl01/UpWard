@@ -16,6 +16,7 @@ object AppRoute {
     const val BACKUP_SETTINGS = "backup_settings"
     const val PERMISSION_SETTINGS = "permission_settings"
     const val API_SETTINGS = "api_settings"
+    const val IMAGE_SERVER_SETTINGS = "image_server_settings"
     const val VIOLATION_CHAT = "violation_chat"
     const val NOTIFICATION_LOG = "notification_log"
 

@@ -27,6 +27,7 @@ fun ConfigSettingsScreen(
     onOpenBackup: () -> Unit,
     onOpenPermission: () -> Unit,
     onOpenApi: () -> Unit,
+    onOpenImageServer: () -> Unit,
     onOpenNotificationLog: () -> Unit
 ) {
     Column(
@@ -93,6 +94,13 @@ fun ConfigSettingsScreen(
                 title = "API 设置",
                 description = "管理 AI 接口配置，选择当前使用的 API。",
                 onClick = onOpenApi
+            )
+            Spacer(modifier = Modifier.height(10.dp))
+            SettingsEntryItem(
+                icon = LucideR.drawable.lucide_ic_image,
+                title = "图片服务器",
+                description = "配置图片服务器地址、数据源与 API token，用于上传图片和让 AI 读取。",
+                onClick = onOpenImageServer
             )
         }
     }

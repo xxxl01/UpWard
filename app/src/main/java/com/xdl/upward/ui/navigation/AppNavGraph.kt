@@ -12,6 +12,7 @@ import androidx.navigation.navArgument
 import com.xdl.upward.ui.api.ApiConfigEditScreen
 import com.xdl.upward.ui.challenge.ChallengeScreen
 import com.xdl.upward.ui.config.ApiSettingsScreen
+import com.xdl.upward.ui.config.ImageServerSettingsScreen
 import com.xdl.upward.ui.config.BackupSettingsScreen
 import com.xdl.upward.ui.config.ConfigSettingsScreen
 import com.xdl.upward.ui.config.NotificationLogScreen
@@ -70,7 +71,15 @@ fun AppNavGraph() {
                 onOpenBackup = { navController.navigate(AppRoute.BACKUP_SETTINGS) },
                 onOpenPermission = { navController.navigate(AppRoute.PERMISSION_SETTINGS) },
                 onOpenApi = { navController.navigate(AppRoute.API_SETTINGS) },
+                onOpenImageServer = { navController.navigate(AppRoute.IMAGE_SERVER_SETTINGS) },
                 onOpenNotificationLog = { navController.navigate(AppRoute.NOTIFICATION_LOG) }
+            )
+        }
+
+        composable(AppRoute.IMAGE_SERVER_SETTINGS) {
+            ImageServerSettingsScreen(
+                onBack = { navController.popBackStack() },
+                onSaved = { navController.popBackStack() }
             )
         }
 

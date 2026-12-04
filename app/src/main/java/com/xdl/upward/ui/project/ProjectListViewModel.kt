@@ -2,6 +2,12 @@ package com.xdl.upward.ui.project
 
 import android.app.Application
 import android.app.AlarmManager
+import android.net.Uri
+import android.webkit.MimeTypeMap
+import com.xdl.upward.data.remote.ImageServerClient
+import com.xdl.upward.data.remote.ImageServerConfig
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.xdl.upward.data.local.AppDatabase
@@ -56,6 +62,52 @@ class ProjectListViewModel(application: Application) : AndroidViewModel(applicat
     )
 
     val projects: Flow<List<ProjectEntity>> = repository.observeProjects()
+
+    // 图片上传：uploading 为进行中，uploadResult 非空时页面弹窗展示各张结果后清空
+    private val _uploading = MutableStateFlow(false)
+    val uploading: StateFlow<Boolean> = _uploading.asStateFlow()
+    private val _uploadResult = MutableStateFlow("")
+    val uploadResult: StateFlow<String> = _uploadResult.asStateFlow()
+
+    fun clearUploadResult() {
+        _uploadResult.value = ""
+    }
+
+    // 批量上传：每张图一个 POST、原始字节直传，文件名 photo-<时间戳>-<序号>.<扩展名>，逐张记录结果。
+    fun uploadImages(uris: List<Uri>) {
+        if (uris.isEmpty() || _uploading.value) return
+        viewModelScope.launch {
+            val config = ImageServerConfig.load(configRepository)
+            if (!config.isConfigured) {
+                _uploadResult.value = "请先在 设置 → 图片服务器 里配置服务器地址、数据源和令牌。"
+                return@launch
+            }
+            _uploading.value = true
+            val client = ImageServerClient(config)
+            val context = getApplication<Application>()
+            val lines = mutableListOf<String>()
+            var success = 0
+            val stamp = System.currentTimeMillis()
+            uris.forEachIndexed { index, uri ->
+                val ext = MimeTypeMap.getSingleton()
+                    .getExtensionFromMimeType(context.contentResolver.getType(uri))
+                    ?.takeIf { it.isNotBlank() } ?: "jpg"
+                val name = "photo-$stamp-${index + 1}.$ext"
+                try {
+                    val bytes = withContext(Dispatchers.IO) {
+                        context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                    } ?: throw IllegalStateException("图片读取失败")
+                    client.upload(name, bytes)
+                    success++
+                    lines.add("✓ $name")
+                } catch (e: Exception) {
+                    lines.add("✗ $name：${e.message ?: "上传失败"}")
+                }
+            }
+            _uploading.value = false
+            _uploadResult.value = "上传完成：成功 $success / ${uris.size}\n" + lines.joinToString("\n")
+        }
+    }
 
     private val _violationCount = MutableStateFlow(0)
     val violationCount: StateFlow<Int> = _violationCount.asStateFlow()

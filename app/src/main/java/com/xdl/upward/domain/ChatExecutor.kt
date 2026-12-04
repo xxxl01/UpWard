@@ -1,11 +1,17 @@
 package com.xdl.upward.domain
 
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import java.io.File
+import java.io.FileOutputStream
 import com.xdl.upward.data.local.AiApiEntity
 import com.xdl.upward.data.local.AppDatabase
 import com.xdl.upward.data.local.DailyStatusEntity
 import com.xdl.upward.data.local.ProjectEntity
 import com.xdl.upward.data.remote.AiApiService
+import com.xdl.upward.data.remote.ImageServerClient
+import com.xdl.upward.data.remote.ImageServerConfig
 import com.xdl.upward.data.repository.AiApiRepository
 import com.xdl.upward.data.repository.ChallengeRepository
 import com.xdl.upward.data.repository.ConfigRepository
@@ -38,6 +44,11 @@ import java.time.OffsetDateTime
  * 正在进行的流式请求也会继续执行，回复写入数据库；重新进入页面后通过 observeProjectChat 恢复执行状态。
  */
 object ChatExecutor {
+    // 配置了图片服务器时附加到系统提示词的读图工具说明
+    private const val IMAGE_TOOL_PROMPT = """你还可以读取用户上传到图片服务器的图片。当用户提到刚上传的图片、截图、照片，或你需要看图才能回应时，在 jsonl 代码块里写一行：
+{"name":"view_server_images","arguments":{"count":5}}
+count 是要读取的张数，1 到 10，由你按需要决定；系统会取服务器上文件名倒序最新的 count 张图片，在你的这条回复结束后追加一轮，把图片附给你，你再基于图片继续回复用户。每次对话最多触发一轮读图，每次调用都会重新读取最新的图片（不会去重）；不需要看图时不要调用。"""
+
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val WEEKDAYS = listOf("周一", "周二", "周三", "周四", "周五", "周六", "周日")
 
@@ -189,6 +200,7 @@ object ChatExecutor {
                     }
                 }
 
+                val imageServer = ImageServerConfig.load(deps.configRepository)
                 val api = deps.aiApiRepository.getSelected()
                 if (api == null) {
                     if (shouldRestoreRequiredTime) {
@@ -236,8 +248,7 @@ object ChatExecutor {
                         如果你决定强制指定下一次汇报时间，在 jsonl 代码块中写一行：
                          {"name":"set_next_resume_time","arguments":{"start_at":"ISO-8601 时间","quick_replies":{"good":["句子1","句子2","句子3"],"medium":["句子1","句子2","句子3"],"bad":["句子1","句子2","句子3"]}}}
                          quick_replies 是给用户到点汇报时用的快捷回复：good / medium / bad 分别对应用户状态好 / 一般 / 差，每档恰好 3 句，共 9 句。每句都是用户视角、第一人称、可以直接发给你的一句完整回复，要结合当前项目和上下文写得具体自然、有个人口吻，不要只是“状态很好”“状态一般”“状态很差”这类死板的模板句，同一档的 3 句要有区别。必须写在同一行 JSON 里，不要换行。
-                         工具规则：AI 只能填写 start_at，系统会把结束时间固定为开始时间之后 25 分钟，AI 提供的 end_at 会被忽略。start_at 不能早于当前时间；已有汇报时间时，既可以提前，也可以延后。只在确实要安排恢复窗口时调用一次；窗口结束且用户未回复时会记一次违规并清除窗口，不会自动开启新窗口。
-                        """.trimIndent()
+                         工具规则：AI 只能填写 start_at，系统会把结束时间固定为开始时间之后 25 分钟，AI 提供的 end_at 会被忽略。start_at 不能早于当前时间；已有汇报时间时，既可以提前，也可以延后。只在确实要安排恢复窗口时调用一次；窗口结束且用户未回复时会记一次违规并清除窗口，不会自动开启新窗口。                        """.trimIndent() + (if (imageServer.isConfigured) "\n\n" + IMAGE_TOOL_PROMPT else "")
                     )
                 }
                 buildChallengeSystemMessage(deps, projectId)?.let { challengeMessage ->
@@ -250,44 +261,16 @@ object ChatExecutor {
                 }
                 appendInnerVoicePrompt(requestMessages, project)
 
-                var assistantMessageId = 0L
-                val reply = StringBuilder()
-                var lastUpdateAt = 0L
-                val finalReply = deps.aiApiService.streamChat(
-                    api = api,
-                    messages = requestMessages,
-                    onContentDelta = { delta ->
-                        update(projectId) { it.copy(aiThinking = false) }
-                        reply.append(delta)
-                        if (assistantMessageId == 0L) {
-                            assistantMessageId = deps.messageRepository.addAssistantMessage(projectId, reply.toString())
-                            lastUpdateAt = System.currentTimeMillis()
-                        } else {
-                            val now = System.currentTimeMillis()
-                            if (now - lastUpdateAt >= 250L) {
-                                deps.messageRepository.updateMessageContent(assistantMessageId, reply.toString())
-                                lastUpdateAt = now
-                            }
-                        }
-                    },
-                    onReasoningDelta = {
-                        if (reply.isEmpty()) {
-                            update(projectId) { it.copy(aiThinking = true) }
-                        }
-                    }
-                )
-                val visibleReply = executeToolCalls(deps, projectId, finalReply)
-                if (assistantMessageId != 0L) {
-                    // 回复为空时不留空气泡
-                    if (visibleReply.isEmpty()) {
-                        deps.messageRepository.deleteMessage(assistantMessageId)
-                    } else {
-                        deps.messageRepository.updateMessageContent(assistantMessageId, visibleReply)
-                    }
-                } else if (visibleReply.isNotEmpty()) {
-                    deps.messageRepository.addAssistantMessage(projectId, visibleReply)
-                } else {
+                val (finalReply, assistantMessageId) = streamAssistantReply(deps, projectId, api, requestMessages)
+                val hasVisible = finishAssistantReply(deps, projectId, finalReply, assistantMessageId)
+                if (!hasVisible && assistantMessageId == 0L) {
                     throw IllegalStateException("AI 回复为空")
+                }
+                // AI 调用了读图工具：追加一轮带图请求（只一轮，追加轮里再调用会被忽略）
+                if (imageServer.isConfigured) {
+                    parseToolCalls(finalReply).firstOrNull { it.optString("name") == "view_server_images" }?.let { call ->
+                        runServerImageFollowUp(deps, projectId, api, imageServer, requestMessages, finalReply, call)
+                    }
                 }
                 sendCompleted = true
             } catch (e: CancellationException) {
@@ -320,6 +303,142 @@ object ChatExecutor {
                 }
             }
         }
+    }
+
+
+    // 流式请求一次并把回复实时写进一条 assistant 消息；返回完整回复和该消息 id（没有收到正文时为 0）。
+    private suspend fun streamAssistantReply(
+        deps: ProjectChatDeps,
+        projectId: Long,
+        api: AiApiEntity,
+        messages: List<AiChatMessage>
+    ): Pair<String, Long> {
+        var assistantMessageId = 0L
+        val reply = StringBuilder()
+        var lastUpdateAt = 0L
+        val finalReply = deps.aiApiService.streamChat(
+            api = api,
+            messages = messages,
+            onContentDelta = { delta ->
+                update(projectId) { it.copy(aiThinking = false) }
+                reply.append(delta)
+                if (assistantMessageId == 0L) {
+                    assistantMessageId = deps.messageRepository.addAssistantMessage(projectId, reply.toString())
+                    lastUpdateAt = System.currentTimeMillis()
+                } else {
+                    val now = System.currentTimeMillis()
+                    if (now - lastUpdateAt >= 250L) {
+                        deps.messageRepository.updateMessageContent(assistantMessageId, reply.toString())
+                        lastUpdateAt = now
+                    }
+                }
+            },
+            onReasoningDelta = {
+                if (reply.isEmpty()) {
+                    update(projectId) { it.copy(aiThinking = true) }
+                }
+            }
+        )
+        return finalReply to assistantMessageId
+    }
+
+    // 回复收尾：执行工具、写回最终正文；回复为空时不留空气泡。返回是否有可见正文。
+    private suspend fun finishAssistantReply(
+        deps: ProjectChatDeps,
+        projectId: Long,
+        finalReply: String,
+        assistantMessageId: Long
+    ): Boolean {
+        val visibleReply = executeToolCalls(deps, projectId, finalReply)
+        if (assistantMessageId != 0L) {
+            if (visibleReply.isEmpty()) {
+                deps.messageRepository.deleteMessage(assistantMessageId)
+            } else {
+                deps.messageRepository.updateMessageContent(assistantMessageId, visibleReply)
+            }
+        } else if (visibleReply.isNotEmpty()) {
+            deps.messageRepository.addAssistantMessage(projectId, visibleReply)
+        }
+        return visibleReply.isNotEmpty()
+    }
+
+    // AI 调用 view_server_images 后追加的一轮请求：下载服务器上按文件名倒序最新的几张图，
+    // 缩放压缩后随一条系统说明（不入库）附给 AI，AI 的新回复作为新消息写入。每次发送最多追加一轮，防止反复调用。
+    private suspend fun runServerImageFollowUp(
+        deps: ProjectChatDeps,
+        projectId: Long,
+        api: AiApiEntity,
+        imageServer: ImageServerConfig,
+        requestMessages: List<AiChatMessage>,
+        firstReply: String,
+        toolJson: JSONObject
+    ) {
+        val count = toolJson.optJSONObject("arguments")?.optInt("count", 5)?.coerceIn(1, 10) ?: 5
+        val cacheDir = File(deps.appContext.cacheDir, "server_images").apply { mkdirs() }
+        val paths = mutableListOf<String>()
+        try {
+            val client = ImageServerClient(imageServer)
+            val names = client.latestFiles(count)
+            if (names.isEmpty()) {
+                update(projectId) { it.copy(errorMessage = "图片服务器上没有图片。") }
+                return
+            }
+            val loadedNames = mutableListOf<String>()
+            var failed = 0
+            for ((index, name) in names.withIndex()) {
+                try {
+                    val saved = withContext(Dispatchers.IO) {
+                        compressToWebp(client.download(name), File(cacheDir, "srv_${System.currentTimeMillis()}_$index.webp"))
+                    }
+                    paths.add(saved)
+                    loadedNames.add(name)
+                } catch (e: Exception) {
+                    failed++
+                }
+            }
+            if (paths.isEmpty()) {
+                update(projectId) { it.copy(errorMessage = "服务器图片下载或解码失败，未发送给 AI。") }
+                return
+            }
+            if (failed > 0) update(projectId) { it.copy(errorMessage = "有 $failed 张图片读取失败，已跳过。") }
+            val followMessages = requestMessages.toMutableList()
+            followMessages.add(AiChatMessage("assistant", firstReply))
+            followMessages.add(
+                AiChatMessage(
+                    "user",
+                    "[系统消息，不是用户发送的] 你刚才调用了 view_server_images。以下是图片服务器上按文件名倒序最新的 ${paths.size} 张图片，按顺序依次是：${loadedNames.joinToString("、")}。请结合图片内容继续回复用户；这一轮不要再调用 view_server_images。"
+                )
+            )
+            bindImagesToLastUserMessage(deps, projectId, api, followMessages, paths)
+            update(projectId) { it.copy(aiThinking = true) }
+            val (reply, messageId) = streamAssistantReply(deps, projectId, api, followMessages)
+            finishAssistantReply(deps, projectId, reply, messageId)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            update(projectId) { it.copy(errorMessage = "读取服务器图片失败：${e.message ?: "未知错误"}") }
+        } finally {
+            cacheDir.listFiles()?.forEach { it.delete() }
+        }
+    }
+
+    // 原图字节解码（按需降采样）、长边缩到 1600、压成 webp 写入 outFile，返回路径。
+    private fun compressToWebp(bytes: ByteArray, outFile: File): String {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+        var sample = 1
+        while (maxOf(bounds.outWidth, bounds.outHeight) / sample > 3200) sample *= 2
+        val bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, BitmapFactory.Options().apply { inSampleSize = sample })
+            ?: throw IllegalStateException("图片无法解码")
+        val maxSide = 1600
+        val scaled = if (bitmap.width > maxSide || bitmap.height > maxSide) {
+            val scale = maxSide.toFloat() / maxOf(bitmap.width, bitmap.height).toFloat()
+            Bitmap.createScaledBitmap(bitmap, (bitmap.width * scale).toInt(), (bitmap.height * scale).toInt(), true)
+        } else bitmap
+        FileOutputStream(outFile).use { scaled.compress(Bitmap.CompressFormat.WEBP_LOSSY, 80, it) }
+        if (scaled !== bitmap) scaled.recycle()
+        bitmap.recycle()
+        return outFile.absolutePath
     }
 
     private fun parseImagePaths(imagePathsJson: String): List<String> {
@@ -526,6 +645,8 @@ object ChatExecutor {
                 when (toolJson.optString("name")) {
                     "set_next_resume_time" -> executeSetNextResumeTime(deps, projectId, toolJson)
                     "complete_daily_challenge" -> executeCompleteDailyChallenge(deps, projectId, toolJson)
+                    // 读图工具由 sendUserMessage 在回复结束后另起一轮处理，这里不产生提示
+                    "view_server_images" -> ""
                     else -> "工具调用失败：未知工具 ${toolJson.optString("name")}。"
                 }
             } catch (e: Exception) {

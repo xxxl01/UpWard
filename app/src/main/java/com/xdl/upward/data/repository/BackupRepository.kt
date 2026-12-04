@@ -177,6 +177,8 @@ class BackupRepository(
             )
         }
 
+        // 恢复会清空 config 表：先取出本机的图片服务器令牌，恢复后写回（备份里没有它）
+        val keptImageToken = database.configDao().getValue(com.xdl.upward.data.remote.ImageServerConfig.KEY_TOKEN)
         database.withTransaction {
             database.messageDao().deleteAll()
             database.dailyRecordDao().deleteAll()
@@ -199,6 +201,10 @@ class BackupRepository(
             if (apis.isNotEmpty()) database.aiApiDao().insertAll(apis)
             val configs = readConfigs(json.getJSONArray("configs"))
             if (configs.isNotEmpty()) database.configDao().insertAll(configs)
+            if (!keptImageToken.isNullOrEmpty()) {
+                database.configDao().deleteByKey(com.xdl.upward.data.remote.ImageServerConfig.KEY_TOKEN)
+                database.configDao().insert(ConfigEntity(key = com.xdl.upward.data.remote.ImageServerConfig.KEY_TOKEN, value = keptImageToken))
+            }
             val challenges = readChallenges(json.optJSONArray("challenges"))
             if (challenges.isNotEmpty()) database.challengeDao().insertAll(challenges)
             val checkIns = readChallengeCheckIns(json.optJSONArray("challenge_checkins"))
@@ -286,6 +292,8 @@ class BackupRepository(
     private fun configsToJson(configs: List<ConfigEntity>): JSONArray {
         val array = JSONArray()
         configs.forEach { config ->
+            // 图片服务器令牌只留在本机，不写进备份文件
+            if (config.key == com.xdl.upward.data.remote.ImageServerConfig.KEY_TOKEN) return@forEach
             array.put(
                 JSONObject()
                     .put("id", config.id)
