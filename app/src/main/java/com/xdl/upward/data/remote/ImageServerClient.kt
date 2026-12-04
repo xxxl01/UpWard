@@ -78,8 +78,10 @@ class ImageServerClient(private val config: ImageServerConfig) {
             .addQueryParameter("only", "files")
             .build()
         execute(request(url).get().build()) { response ->
-            val files = JSONObject(response.body?.string().orEmpty()).optJSONArray("files")
-                ?: throw ImageServerException("服务器返回的列表格式不正确")
+            val text = response.body?.string().orEmpty()
+            val json = try { JSONObject(text) } catch (e: Exception) { throw ImageServerException("服务器返回的列表格式不正确") }
+            // 目录里没有文件时服务器返回 {}（没有 files 字段）或 files 为 null，按空列表处理
+            val files = json.optJSONArray("files") ?: return@execute emptyList()
             (0 until files.length()).map { files.getString(it) }
         }
     }
